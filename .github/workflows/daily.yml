@@ -2,6 +2,10 @@
 name: Daily Calendar
 
 on:
+  schedule:
+    # Every day at 08:00 Tehran time
+    - cron: '30 4 * * *'
+
   workflow_dispatch:
 
 permissions:
@@ -39,7 +43,16 @@ jobs:
           CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
           PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
         run: |
+          echo "======================================"
           echo "Starting Daily Calendar"
-          echo "Tehran time:"
+          echo "UTC time:"
+          date -u
+          echo "Iran time:"
           date
+          echo "======================================"
+
           python calendar_bot.py
+
+          echo "======================================"
+          echo "Calendar job finished"
+          echo "======================================"
