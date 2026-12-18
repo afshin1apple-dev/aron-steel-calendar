@@ -1,63 +1,42 @@
+
 import os
 import re
 import sys
+import json
+import time
 import requests
-import pandas as pd
 
-from io import StringIO
 from datetime import datetime
 from zoneinfo import ZoneInfo
+from urllib.parse import urlparse
 
 from PIL import Image, ImageDraw, ImageFont
+from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
 
-from holiday import (
-    is_non_working_day,
-    get_holiday_name,
-)
+from holiday import is_non_working_day, get_holiday_name
+
 
 # =========================================================
 # SETTINGS
 # =========================================================
 
-TIMEOUT = 30
-
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (X11; Linux x86_64) "
-        "AppleWebKit/537.36 "
-        "(KHTML, like Gecko) "
-        "Chrome/125.0 Safari/537.36"
-    ),
-    "Accept-Language": "fa-IR,fa;q=0.9,en;q=0.8",
-}
+SOURCE_URL = (
+    "https://www.digiahan.com/Category/42/"
+    "%D8%AA%DB%8C%D8%B1%D8%A2%D9%87%D9%86"
+)
 
 TOKEN = os.environ.get("BOT_TOKEN")
 CHANNEL = os.environ.get("CHANNEL_ID")
-PEXELS_KEY = os.environ.get("PEXELS_API_KEY")
 
 TEHRAN = ZoneInfo("Asia/Tehran")
 
+TIMEOUT = 60000
+MAX_PAGES = 30
 
-# =========================================================
-# SOURCE
-# =========================================================
-#
-# AhanOnline
-# قیمت تیرآهن ذوب آهن اصفهان
-# =========================================================
-
-SOURCE_URL = (
-    "https://ahanonline.com/product-category/"
-    "%D8%AA%DB%8C%D8%B1%D8%A2%D9%87%D9%86-%D9%88-%D9%87%D8%A7%D8%B4/"
-    "%D8%AA%DB%8C%D8%B1%D8%A2%D9%87%D9%86/"
+STATE_FILE = os.environ.get(
+    "IPE_STATE_FILE",
+    ".ipe_state/state.json"
 )
-
-
-# =========================================================
-# IMAGE / FONT
-# =========================================================
-
-IMAGE_FILE = "ipe_price_card.jpg"
 
 FONT_FILE = "NotoSansArabic-Regular.ttf"
 
@@ -67,600 +46,434 @@ FONT_URL = (
     "NotoSansArabic-Regular.ttf"
 )
 
-PEXELS_URL = "https://api.pexels.com/v1/search"
-
-
-# =========================================================
-# PUBLISH SETTINGS
-# =========================================================
-
 PUBLISH_HOUR = 14
-PUBLISH_MINUTE = 0
 
-EXPECTED_SIZES = 9
+WATERMARK = "@arvand_aron_steel"
 
-
-# =========================================================
-# IPE SIZES
-# =========================================================
-
-ALLOWED_SIZES = {
-    "12",
-    "14",
-    "16",
-    "18",
-    "20",
-    "22",
-    "24",
-    "27",
-    "30",
-}
+FACTORY_GROUP = "zob"
+OTHER_GROUP = "other"
 
 
 # =========================================================
-# NUMBER NORMALIZATION
+# NUMBER AND TEXT
 # =========================================================
 
 def normalize_number(value):
 
-    if value is None:
-        return ""
-
-    text = str(value)
+    text = str(value or "")
 
     persian = "۰۱۲۳۴۵۶۷۸۹"
     arabic = "٠١٢٣٤٥٦٧٨٩"
 
-    for i, ch in enumerate(persian):
-        text = text.replace(
-            ch,
-            str(i)
-        )
+    for i, char in enumerate(persian):
+        text = text.replace(char, str(i))
 
-    for i, ch in enumerate(arabic):
-        text = text.replace(
-            ch,
-            str(i)
-        )
+    for i, char in enumerate(arabic):
+        text = text.replace(char, str(i))
 
     return text
 
-
-# =========================================================
-# CLEAN TEXT
-# =========================================================
 
 def clean_text(value):
 
     text = normalize_number(value)
 
-    text = text.replace(
-        "\u200c",
-        " "
-    )
+    text = text.replace("\u200c", " ")
+    text = text.replace("\xa0", " ")
 
-    text = text.replace(
-        "\n",
-        " "
-    )
+    text = re.sub(r"[ \t]+", " ", text)
 
-    text = re.sub(
-        r"\s+",
-        " ",
-        text
-    )
+    return text.strip()
+
+
+def normalize_key(value):
+
+    text = clean_text(value).lower()
+
+    text = text.replace("ي", "ی")
+    text = text.replace("ك", "ک")
+
+    text = re.sub(r"\s+", " ", text)
 
     return text.strip()
 
 
 # =========================================================
-# EXTRACT PRICE
+# PRODUCT IDENTIFICATION
 # =========================================================
 
-def extract_price(value):
+def is_product_title(line):
 
-    if value is None:
-        return None
+    text = normalize_key(line)
 
-    text = clean_text(value)
-
-    if not text:
-        return None
-
-    if "تماس" in text:
-        return None
-
-    text = text.replace(
-        "٬",
-        ","
+    return bool(
+        re.search(
+            r"(تیرآهن|تیر آهن|ipe)\s*[-]?\s*\d{1,2}",
+            text,
+            re.IGNORECASE
+        )
     )
 
-    text = text.replace(
-        "،",
-        ","
+
+def extract_size(title):
+
+    text = normalize_key(title)
+
+    match = re.search(
+        r"(?:تیرآهن|تیر آهن|ipe)\s*[-]?\s*(\d{1,2})",
+        text,
+        re.IGNORECASE
     )
 
-    numbers = re.findall(
-        r"\d[\d,]*",
+    if not match:
+        return None
+
+    size = int(match.group(1))
+
+    if not 8 <= size <= 60:
+        return None
+
+    return str(size)
+
+
+def is_zob_ahan(text):
+
+    text = normalize_key(text)
+
+    return any(
+        name in text
+        for name in (
+            "ذوب آهن",
+            "ذوباهن",
+            "اصفهان",
+        )
+    )
+
+
+def extract_weight(title):
+
+    text = normalize_number(title)
+
+    match = re.search(
+        r"[-–]\s*(\d{2,4})\s*$",
         text
     )
 
+    return match.group(1) if match else None
+
+
+def extract_price(block):
+
+    text = normalize_number(block)
+
+    if "تماس بگیرید" in text:
+        return "تماس بگیرید"
+
+    if "تماس بگیرید" in text.replace(" ", ""):
+        return "تماس بگیرید"
+
+    lines = [
+        clean_text(line)
+        for line in text.splitlines()
+        if clean_text(line)
+    ]
+
     candidates = []
 
-    for number in numbers:
+    for line in lines:
 
-        try:
-
-            value_int = int(
-                number.replace(
-                    ",",
-                    ""
-                )
-            )
-
-            # -------------------------------------------------
-            # قیمت‌های واقعی تیرآهن
-            # -------------------------------------------------
-
-            if value_int >= 10000:
-
-                candidates.append(
-                    value_int
-                )
-
-        except Exception:
-
+        if re.search(r"[a-zA-Z]", line):
             continue
 
-    if not candidates:
+        numbers = re.findall(
+            r"(?<!\d)\d[\d,٬،.]*",
+            line
+        )
 
+        for number in numbers:
+
+            number = (
+                number.replace(",", "")
+                .replace("٬", "")
+                .replace("،", "")
+                .replace(".", "")
+            )
+
+            try:
+                price = int(number)
+            except ValueError:
+                continue
+
+            if price >= 10000:
+                candidates.append(price)
+
+    if not candidates:
         return None
 
     return candidates[-1]
 
 
-# =========================================================
-# EXTRACT SIZE
-# =========================================================
-
-def extract_size(text):
-
-    text = clean_text(text)
-
-    patterns = [
-
-        r"IPE\s*(\d{2})",
-
-        r"تیرآهن\s*(?:ذوب\s*آهن\s*)?(\d{2})",
-
-        r"تیر آهن\s*(?:ذوب\s*آهن\s*)?(\d{2})",
-
-        r"\b(\d{2})\b",
-    ]
-
-    for pattern in patterns:
-
-        match = re.search(
-            pattern,
-            text,
-            re.IGNORECASE
-        )
-
-        if not match:
-            continue
-
-        size = match.group(1)
-
-        if size in ALLOWED_SIZES:
-
-            return size
-
-    return None
-
-
-# =========================================================
-# DETECT DELIVERY
-# =========================================================
-
-def detect_delivery(text):
-
-    text = clean_text(text)
-
-    # -----------------------------------------------------
-    # کارخانه
-    # -----------------------------------------------------
-
-    if "کارخانه" in text:
-
-        return "کارخانه"
-
-
-    # -----------------------------------------------------
-    # بنگاه تهران
-    # -----------------------------------------------------
-
-    if (
-        "بنگاه تهران" in text
-        or "تهران" in text
-    ):
-
-        return "تهران"
-
-
-    return None
-
-
-# =========================================================
-# DETECT UNIT
-# =========================================================
-
 def detect_unit(text):
 
-    text = clean_text(text)
-
-    if "کیلوگرم" in text:
-
-        return "کیلوگرم"
+    text = normalize_key(text)
 
     if "کیلو" in text:
-
         return "کیلوگرم"
 
     if "شاخه" in text:
-
         return "شاخه"
 
-    return None
+    return "مشخص نشده"
+
+
+def detect_delivery(text):
+
+    text = normalize_key(text)
+
+    if "کارخانه" in text:
+        return "کارخانه"
+
+    if "تهران" in text:
+        return "تهران"
+
+    if "بنگاه" in text:
+        return "بنگاه"
+
+    return "مشخص نشده"
 
 
 # =========================================================
-# CHECK ZOB AHAN
+# PARSE PRODUCT BLOCKS
 # =========================================================
 
-def is_zob_ahan(text):
+def parse_product_blocks(page_text, page_number):
 
-    text = clean_text(text)
+    lines = [
+        clean_text(line)
+        for line in page_text.splitlines()
+        if clean_text(line)
+    ]
 
-    return (
-        "ذوب آهن" in text
-        or "ذوب‌آهن" in text
-        or "ذوباهن" in text
-    )
+    starts = [
+        index
+        for index, line in enumerate(lines)
+        if is_product_title(line)
+    ]
+
+    products = []
+
+    for position, start in enumerate(starts):
+
+        end = (
+            starts[position + 1]
+            if position + 1 < len(starts)
+            else min(start + 12, len(lines))
+        )
+
+        block_lines = lines[start:end]
+
+        if not block_lines:
+            continue
+
+        title = block_lines[0]
+
+        block = "\n".join(block_lines)
+
+        size = extract_size(title)
+
+        if not size:
+            continue
+
+        price = extract_price(block)
+
+        if price is None:
+            continue
+
+        weight = extract_weight(title)
+
+        unit = detect_unit(block)
+
+        delivery = detect_delivery(block)
+
+        product = {
+            "title": title,
+            "size": size,
+            "weight": weight,
+            "unit": unit,
+            "delivery": delivery,
+            "price": price,
+            "factory": (
+                "ذوب آهن اصفهان"
+                if is_zob_ahan(block)
+                else "سایر کارخانه‌ها"
+            ),
+            "page": page_number,
+            "raw": block,
+        }
+
+        products.append(product)
+
+    return products
 
 
 # =========================================================
-# PARSE IPE PRICES
+# BROWSER SCRAPER
 # =========================================================
 
-def parse_ipe_prices():
+def scrape_digiahan():
 
-    print(
-        "========================================"
-    )
+    all_products = []
+    seen = set()
 
-    print(
-        "Getting IPE prices from AhanOnline..."
-    )
+    empty_pages = 0
 
-    print(
-        "SOURCE:",
-        SOURCE_URL
-    )
+    print("Opening Digiahan with Chromium...")
 
-    print(
-        "========================================"
-    )
+    with sync_playwright() as playwright:
 
-
-    try:
-
-        response = requests.get(
-            SOURCE_URL,
-            headers=HEADERS,
-            timeout=TIMEOUT
+        browser = playwright.chromium.launch(
+            headless=True,
+            args=["--no-sandbox"]
         )
 
-        response.raise_for_status()
-
-    except Exception as e:
-
-        print(
-            "FETCH ERROR:",
-            type(e).__name__,
-            str(e)
+        page = browser.new_page(
+            locale="fa-IR",
+            viewport={
+                "width": 1440,
+                "height": 1000,
+            }
         )
 
-        return []
+        page.set_default_timeout(TIMEOUT)
 
+        for page_number in range(1, MAX_PAGES + 1):
 
-    print(
-        "HTTP STATUS:",
-        response.status_code
-    )
-
-
-    # =====================================================
-    # READ HTML TABLES
-    # =====================================================
-
-    try:
-
-        tables = pd.read_html(
-            StringIO(
-                response.text
-            )
-        )
-
-    except Exception as e:
-
-        print(
-            "TABLE ERROR:",
-            type(e).__name__,
-            str(e)
-        )
-
-        return []
-
-
-    print(
-        f"Tables found: {len(tables)}"
-    )
-
-
-    factory = {}
-
-    tehran = {}
-
-
-    # =====================================================
-    # SCAN TABLES
-    # =====================================================
-
-    for table_index, df in enumerate(
-        tables
-    ):
-
-        print(
-            f"Checking table {table_index + 1}: "
-            f"{df.shape}"
-        )
-
-
-        for _, row in df.iterrows():
-
-            values = [
-
-                clean_text(x)
-
-                for x in row.tolist()
-
-            ]
-
-
-            if len(values) < 2:
-
-                continue
-
-
-            row_text = " | ".join(
-                values
+            url = (
+                SOURCE_URL
+                + f"#/filters/page/{page_number}"
             )
 
+            print("Loading page:", page_number)
 
-            # =================================================
-            # فقط تیرآهن ذوب آهن
-            # =================================================
+            try:
 
-            if not is_zob_ahan(
-                row_text
-            ):
-
-                continue
-
-
-            # =================================================
-            # SIZE
-            # =================================================
-
-            size = extract_size(
-                row_text
-            )
-
-
-            if size is None:
-
-                continue
-
-
-            # =================================================
-            # DELIVERY
-            # =================================================
-
-            delivery = detect_delivery(
-                row_text
-            )
-
-
-            if delivery is None:
-
-                continue
-
-
-            # =================================================
-            # UNIT
-            # =================================================
-
-            unit = detect_unit(
-                row_text
-            )
-
-
-            if unit is None:
-
-                continue
-
-
-            # =================================================
-            # PRICE
-            # =================================================
-
-            price = None
-
-
-            for value in reversed(
-                values
-            ):
-
-                candidate = extract_price(
-                    value
+                page.goto(
+                    url,
+                    wait_until="domcontentloaded",
+                    timeout=TIMEOUT
                 )
 
+                try:
+                    page.wait_for_load_state(
+                        "networkidle",
+                        timeout=15000
+                    )
+                except PlaywrightTimeout:
+                    pass
 
-                if candidate is None:
+                page.wait_for_timeout(2500)
 
+                page_text = page.locator(
+                    "body"
+                ).inner_text(timeout=TIMEOUT)
+
+            except Exception as error:
+
+                browser.close()
+
+                raise RuntimeError(
+                    f"Page {page_number} could not be read: {error}"
+                )
+
+            products = parse_product_blocks(
+                page_text,
+                page_number
+            )
+
+            new_count = 0
+
+            for product in products:
+
+                key = (
+                    product["title"],
+                    product["price"],
+                    product["delivery"],
+                    product["unit"],
+                )
+
+                if key in seen:
                     continue
 
+                seen.add(key)
+                all_products.append(product)
+                new_count += 1
 
-                price = candidate
+            print(
+                f"Page {page_number}: "
+                f"{len(products)} detected, "
+                f"{new_count} new"
+            )
 
+            if new_count == 0:
+                empty_pages += 1
+            else:
+                empty_pages = 0
+
+            if empty_pages >= 2:
                 break
 
+        browser.close()
 
-            if price is None:
-
-                continue
-
-
-            # =================================================
-            # ITEM
-            # =================================================
-
-            item = {
-
-                "size":
-                    size,
-
-                "delivery":
-                    delivery,
-
-                "unit":
-                    unit,
-
-                "price":
-                    price,
-            }
-
-
-            # =================================================
-            # FACTORY
-            # =================================================
-
-            if (
-                delivery == "کارخانه"
-                and unit == "کیلوگرم"
-            ):
-
-                factory[size] = item
-
-
-            # =================================================
-            # TEHRAN
-            # =================================================
-
-            elif (
-                delivery == "تهران"
-                and unit == "شاخه"
-            ):
-
-                tehran[size] = item
-
-
-    # =====================================================
-    # BUILD RESULTS
-    # =====================================================
-
-    results = []
-
-
-    for size in sorted(
-        ALLOWED_SIZES,
-        key=lambda x: int(x)
-    ):
-
-        results.append(
-            {
-                "size":
-                    size,
-
-                "factory":
-                    factory.get(size),
-
-                "tehran":
-                    tehran.get(size),
-            }
+    if not all_products:
+        raise RuntimeError(
+            "No products were extracted. Nothing will be published."
         )
 
-
-    # =====================================================
-    # DEBUG OUTPUT
-    # =====================================================
-
-    print(
-        "========================================"
-    )
-
-    print(
-        "FACTORY PRICES"
-    )
-
-    print(
-        "========================================"
-    )
+    return all_products
 
 
-    for size in sorted(
-        factory,
-        key=lambda x: int(x)
-    ):
+# =========================================================
+# VALIDATION
+# =========================================================
 
-        print(
-            f"IPE {size}: "
-            f"{factory[size]['price']:,} "
-            f"تومان/کیلو"
+def validate_products(products):
+
+    if len(products) < 2:
+        raise RuntimeError(
+            "Too few products detected."
         )
 
+    for product in products:
 
-    print(
-        "========================================"
-    )
+        if not product.get("title"):
+            raise RuntimeError("Product title is missing.")
 
-    print(
-        "TEHRAN PRICES"
-    )
+        if not product.get("size"):
+            raise RuntimeError("Product size is missing.")
 
-    print(
-        "========================================"
-    )
+        if product.get("price") is None:
+            raise RuntimeError("Product price is missing.")
 
+        if product["price"] != "تماس بگیرید":
 
-    for size in sorted(
-        tehran,
-        key=lambda x: int(x)
-    ):
+            if not isinstance(product["price"], int):
+                raise RuntimeError("Invalid price format.")
 
-        print(
-            f"IPE {size}: "
-            f"{tehran[size]['price']:,} "
-            f"تومان/شاخه"
+            if product["price"] < 10000:
+                raise RuntimeError("Invalid price value.")
+
+    titles = [
+        product["title"]
+        for product in products
+    ]
+
+    if len(titles) != len(set(titles)):
+        raise RuntimeError(
+            "Duplicate product titles detected."
         )
 
-
-    print(
-        "========================================"
-    )
-
-
-    return results
+    print("VALIDATION OK")
+    print("TOTAL PRODUCTS:", len(products))
 
 
 # =========================================================
@@ -669,33 +482,17 @@ def parse_ipe_prices():
 
 def get_font(size):
 
-    if not os.path.exists(
-        FONT_FILE
-    ):
-
-        print(
-            "Downloading Persian font..."
-        )
-
+    if not os.path.exists(FONT_FILE):
 
         response = requests.get(
             FONT_URL,
             timeout=30
         )
 
-
         response.raise_for_status()
 
-
-        with open(
-            FONT_FILE,
-            "wb"
-        ) as f:
-
-            f.write(
-                response.content
-            )
-
+        with open(FONT_FILE, "wb") as file:
+            file.write(response.content)
 
     return ImageFont.truetype(
         FONT_FILE,
@@ -704,981 +501,358 @@ def get_font(size):
 
 
 # =========================================================
-# BACKGROUND
+# IMAGE GENERATION
 # =========================================================
 
-def get_background():
+def create_image(products, group_name, filename):
 
-    if not PEXELS_KEY:
-
+    if not products:
         raise RuntimeError(
-            "PEXELS_API_KEY is missing"
+            f"No products for image group: {group_name}"
         )
 
+    width = 1500
 
-    response = requests.get(
+    row_height = 105
 
-        PEXELS_URL,
+    header_height = 310
 
-        headers={
-            "Authorization":
-                PEXELS_KEY
-        },
+    footer_height = 190
 
-        params={
-            "query":
-                "steel beam construction",
-
-            "orientation":
-                "landscape",
-
-            "per_page":
-                20,
-        },
-
-        timeout=30
+    height = (
+        header_height
+        + len(products) * row_height
+        + footer_height
     )
 
-
-    response.raise_for_status()
-
-
-    photos = response.json().get(
-        "photos",
-        []
-    )
-
-
-    if not photos:
-
+    if height > 9000:
         raise RuntimeError(
-            "No Pexels image found"
+            "Too many rows for one Telegram image."
         )
 
-
-    now = datetime.now(
-        TEHRAN
+    image = Image.new(
+        "RGB",
+        (width, height),
+        (16, 29, 43)
     )
 
+    draw = ImageDraw.Draw(image)
 
-    photo = photos[
-        now.date().toordinal()
-        % len(photos)
-    ]
+    title_font = get_font(48)
+    header_font = get_font(27)
+    row_font = get_font(25)
+    small_font = get_font(22)
 
-
-    image_url = photo[
-        "src"
-    ][
-        "large2x"
-    ]
-
-
-    image_response = requests.get(
-        image_url,
-        timeout=30
-    )
-
-
-    image_response.raise_for_status()
-
-
-    with open(
-        IMAGE_FILE,
-        "wb"
-    ) as f:
-
-        f.write(
-            image_response.content
-        )
-
-
-    return Image.open(
-        IMAGE_FILE
-    ).convert(
-        "RGB"
-    )
-
-
-# =========================================================
-# CREATE PRICE IMAGE
-# =========================================================
-
-def create_price_image(results):
-
-    background = get_background()
-
-
-    width = 1200
-    height = 1600
-
-
-    background = background.resize(
-        (
-            width,
-            height
-        )
-    )
-
-
-    image = background.copy()
-
-
-    draw = ImageDraw.Draw(
-        image,
-        "RGBA"
-    )
-
-
-    # =====================================================
-    # DARK OVERLAY
-    # =====================================================
-
-    draw.rectangle(
-        [
-            0,
-            0,
-            width,
-            height
-        ],
-        fill=(
-            0,
-            0,
-            0,
-            130
-        )
-    )
-
-
-    # =====================================================
-    # PANEL
-    # =====================================================
+    # Main panel
 
     draw.rounded_rectangle(
-        [
-            60,
-            60,
-            width - 60,
-            height - 60
-        ],
-        radius=40,
-        fill=(
-            255,
-            255,
-            255,
-            238
-        )
+        (35, 35, width - 35, height - 35),
+        radius=35,
+        fill=(244, 247, 250)
     )
-
-
-    # =====================================================
-    # FONTS
-    # =====================================================
-
-    title_font = get_font(52)
-
-    subtitle_font = get_font(31)
-
-    header_font = get_font(29)
-
-    row_font = get_font(27)
-
-    watermark_font = get_font(29)
-
-    footer_font = get_font(25)
-
-
-    # =====================================================
-    # TITLE
-    # =====================================================
 
     title = (
-        "🏗 تیرآهن ذوب‌آهن اصفهان"
+        "تیرآهن ذوب‌آهن اصفهان"
+        if group_name == FACTORY_GROUP
+        else "تیرآهن سایر کارخانه‌ها"
     )
-
-
-    bbox = draw.textbbox(
-        (0, 0),
-        title,
-        font=title_font
-    )
-
-
-    title_width = (
-        bbox[2] -
-        bbox[0]
-    )
-
 
     draw.text(
-        (
-            (width - title_width) / 2,
-            105
-        ),
+        (width - 100, 95),
         title,
         font=title_font,
-        fill=(
-            20,
-            40,
-            60,
-            255
-        )
+        fill=(22, 43, 61),
+        anchor="ra",
+        direction="rtl"
     )
-
-
-    # =====================================================
-    # SUBTITLE
-    # =====================================================
-
-    subtitle = (
-        "قیمت روز تیرآهن IPE"
-    )
-
-
-    bbox = draw.textbbox(
-        (0, 0),
-        subtitle,
-        font=subtitle_font
-    )
-
-
-    subtitle_width = (
-        bbox[2] -
-        bbox[0]
-    )
-
 
     draw.text(
-        (
-            (width - subtitle_width) / 2,
-            180
-        ),
-        subtitle,
-        font=subtitle_font,
-        fill=(
-            80,
-            80,
-            80,
-            255
-        )
+        (width - 100, 175),
+        "قیمت روز محصولات دیجی‌آهن",
+        font=header_font,
+        fill=(90, 105, 117),
+        anchor="ra",
+        direction="rtl"
     )
 
+    now = datetime.now(TEHRAN)
 
-    # =====================================================
-    # TABLE HEADER
-    # =====================================================
+    draw.text(
+        (100, 190),
+        now.strftime("%Y/%m/%d  %H:%M"),
+        font=small_font,
+        fill=(90, 105, 117)
+    )
+
+    # Table header
 
     y = 270
 
-
     draw.rounded_rectangle(
-        [
-            110,
-            y,
-            width - 110,
-            y + 70
-        ],
-        radius=15,
-        fill=(
-            35,
-            55,
-            70,
-            255
-        )
+        (80, y, width - 80, y + 75),
+        radius=16,
+        fill=(28, 54, 75)
     )
 
+    columns = [
+        (width - 120, "نام محصول"),
+        (940, "سایز"),
+        (700, "وزن"),
+        (460, "محل تحویل"),
+        (230, "قیمت"),
+    ]
 
-    draw.text(
-        (175, y + 18),
-        "سایز",
-        font=header_font,
-        fill=(
-            255,
-            255,
-            255,
-            255
-        )
-    )
-
-
-    draw.text(
-        (430, y + 18),
-        "کارخانه / کیلو",
-        font=header_font,
-        fill=(
-            255,
-            255,
-            255,
-            255
-        )
-    )
-
-
-    draw.text(
-        (800, y + 18),
-        "تهران / شاخه",
-        font=header_font,
-        fill=(
-            255,
-            255,
-            255,
-            255
-        )
-    )
-
-
-    y += 85
-
-
-    # =====================================================
-    # ROWS
-    # =====================================================
-
-    for result in results:
-
-        size = result["size"]
-
-        factory = result["factory"]
-
-        tehran = result["tehran"]
-
-
-        factory_price = (
-
-            f"{factory['price']:,}"
-
-            if factory
-
-            else "نامشخص"
-
-        )
-
-
-        tehran_price = (
-
-            f"{tehran['price']:,}"
-
-            if tehran
-
-            else "نامشخص"
-
-        )
-
+    for x, label in columns:
 
         draw.text(
-            (175, y),
-            f"IPE {size}",
-            font=row_font,
-            fill=(
-                25,
-                25,
-                25,
-                255
+            (x, y + 21),
+            label,
+            font=header_font,
+            fill=(255, 255, 255),
+            anchor="ra",
+            direction="rtl"
+        )
+
+    y += 95
+
+    # Product rows
+
+    for index, product in enumerate(products):
+
+        if index % 2 == 0:
+            row_color = (232, 238, 243)
+        else:
+            row_color = (250, 251, 252)
+
+        draw.rounded_rectangle(
+            (80, y, width - 80, y + 85),
+            radius=12,
+            fill=row_color
+        )
+
+        weight = product["weight"] or "—"
+
+        price = (
+            f"{product['price']:,}"
+            if isinstance(product["price"], int)
+            else product["price"]
+        )
+
+        values = [
+            (width - 120, product["title"]),
+            (940, product["size"]),
+            (700, weight),
+            (460, product["delivery"]),
+            (230, price),
+        ]
+
+        for x, value in values:
+
+            draw.text(
+                (x, y + 27),
+                str(value),
+                font=row_font,
+                fill=(25, 40, 52),
+                anchor="ra",
+                direction="rtl"
             )
-        )
 
+        y += row_height
 
-        draw.text(
-            (430, y),
-            factory_price,
-            font=row_font,
-            fill=(
-                25,
-                25,
-                25,
-                255
-            )
-        )
+    # Footer
 
+    footer_y = height - 135
 
-        draw.text(
-            (800, y),
-            tehran_price,
-            font=row_font,
-            fill=(
-                25,
-                25,
-                25,
-                255
-            )
-        )
-
-
-        draw.line(
-            [
-                140,
-                y + 55,
-                width - 140,
-                y + 55
-            ],
-            fill=(
-                190,
-                190,
-                190,
-                180
-            ),
-            width=2
-        )
-
-
-        y += 105
-
-
-    # =====================================================
-    # FOOTER
-    # =====================================================
+    draw.line(
+        (100, footer_y - 20, width - 100, footer_y - 20),
+        fill=(190, 200, 210),
+        width=2
+    )
 
     draw.text(
-        (150, y + 10),
-        "💰 کارخانه: تومان / کیلوگرم",
-        font=footer_font,
-        fill=(
-            70,
-            70,
-            70,
-            255
-        )
+        (width - 100, footer_y + 10),
+        "آروند آرون استیل",
+        font=header_font,
+        fill=(30, 55, 75),
+        anchor="ra",
+        direction="rtl"
     )
-
 
     draw.text(
-        (150, y + 55),
-        "🏙 تهران: تومان / شاخه",
-        font=footer_font,
-        fill=(
-            70,
-            70,
-            70,
-            255
-        )
+        (100, footer_y + 15),
+        WATERMARK,
+        font=small_font,
+        fill=(30, 55, 75)
     )
-
-
-    # =====================================================
-    # WATERMARK
-    # =====================================================
-
-    watermark = (
-        "@arvand_aron_steel"
-    )
-
-
-    bbox = draw.textbbox(
-        (0, 0),
-        watermark,
-        font=watermark_font
-    )
-
-
-    watermark_width = (
-        bbox[2] -
-        bbox[0]
-    )
-
-
-    draw.rounded_rectangle(
-        [
-            width - watermark_width - 105,
-            height - 135,
-            width - 45,
-            height - 65
-        ],
-        radius=18,
-        fill=(
-            0,
-            0,
-            0,
-            150
-        )
-    )
-
-
-    draw.text(
-        (
-            width - watermark_width - 78,
-            height - 122
-        ),
-        watermark,
-        font=watermark_font,
-        fill=(
-            255,
-            255,
-            255,
-            235
-        )
-    )
-
-
-    # =====================================================
-    # SAVE
-    # =====================================================
 
     image.save(
-        IMAGE_FILE,
+        filename,
         "JPEG",
-        quality=95
+        quality=92,
+        optimize=True
     )
 
-
-    return IMAGE_FILE
+    return filename
 
 
 # =========================================================
 # CAPTION
 # =========================================================
 
-def build_caption(results):
+def build_caption(products, title):
 
-    now = datetime.now(
-        TEHRAN
+    now = datetime.now(TEHRAN)
+
+    return (
+        f"🏗 <b>{title}</b>\n"
+        f"📅 {now.strftime('%Y/%m/%d')} "
+        f"⏰ {now.strftime('%H:%M')}\n"
+        f"📦 تعداد محصولات: {len(products)}\n\n"
+        "منبع قیمت: دیجی‌آهن\n"
+        "━━━━━━━━━━━━━━\n"
+        "🏭 آروند آرون استیل\n"
+        "👤 مدیریت: افشین آورزمانی\n"
+        "📞 021-22122239\n"
+        "🆔 @arvand_aron_steel"
     )
 
 
-    parts = [
-
-        "🏗 <b>تیرآهن ذوب‌آهن اصفهان</b>",
-
-        "📌 <b>قیمت روز تیرآهن IPE</b>",
-
-        (
-            f"📅 {now.strftime('%Y/%m/%d')} "
-            f"⏰ {now.strftime('%H:%M')}"
-        ),
-
-        "",
-    ]
-
-
-    for result in results:
-
-        size = result["size"]
-
-        factory = result["factory"]
-
-        tehran = result["tehran"]
-
-
-        factory_price = (
-
-            f"{factory['price']:,}"
-
-            if factory
-
-            else "نامشخص"
-
-        )
-
-
-        tehran_price = (
-
-            f"{tehran['price']:,}"
-
-            if tehran
-
-            else "نامشخص"
-
-        )
-
-
-        parts.append(
-            f"🔩 <b>IPE {size}</b>"
-        )
-
-
-        parts.append(
-            f"🏭 کارخانه: "
-            f"<b>{factory_price}</b> تومان/کیلو"
-        )
-
-
-        parts.append(
-            f"🏙 تهران: "
-            f"<b>{tehran_price}</b> تومان/شاخه"
-        )
-
-
-        parts.append("")
-
-
-    parts.extend([
-
-        "📞 جهت اطلاع از قیمت سایر محصولات "
-        "با واحد فروش تماس حاصل نمایید.",
-
-        "",
-
-        "━━━━━━━━━━━━━━",
-
-        "🏭 آروند آرون استیل",
-
-        "👤 مدیریت: افشین آورزمانی",
-
-        "📞 021-22122239",
-
-        "🆔 @arvand_aron_steel",
-
-    ])
-
-
-    return "\n".join(parts)
-
-
 # =========================================================
-# SEND PHOTO
+# STATE MANAGEMENT
 # =========================================================
 
-def send_photo(
-    image_file,
-    caption
-):
+def load_state():
 
-    if not TOKEN:
+    os.makedirs(
+        os.path.dirname(STATE_FILE) or ".",
+        exist_ok=True
+    )
 
-        print(
-            "ERROR: BOT_TOKEN missing"
-        )
-
-        return False
-
-
-    if not CHANNEL:
-
-        print(
-            "ERROR: CHANNEL_ID missing"
-        )
-
-        return False
-
+    if not os.path.exists(STATE_FILE):
+        return {}
 
     try:
 
         with open(
-            image_file,
-            "rb"
-        ) as photo:
+            STATE_FILE,
+            "r",
+            encoding="utf-8"
+        ) as file:
 
-            response = requests.post(
+            state = json.load(file)
 
-                f"https://api.telegram.org/"
-                f"bot{TOKEN}/sendPhoto",
+            if isinstance(state, dict):
+                return state
 
-                data={
+    except Exception:
+        pass
 
-                    "chat_id":
-                        CHANNEL,
-
-                    "caption":
-                        caption,
-
-                    "parse_mode":
-                        "HTML",
-                },
-
-                files={
-
-                    "photo":
-                        photo
-                },
-
-                timeout=60
-            )
+    return {}
 
 
-        if response.ok:
+def save_state(state):
 
-            return True
+    os.makedirs(
+        os.path.dirname(STATE_FILE) or ".",
+        exist_ok=True
+    )
 
+    temporary = STATE_FILE + ".tmp"
 
-        print(
-            "TELEGRAM ERROR:",
-            response.text
+    with open(
+        temporary,
+        "w",
+        encoding="utf-8"
+    ) as file:
+
+        json.dump(
+            state,
+            file,
+            ensure_ascii=False,
+            indent=2
         )
 
-        return False
-
-
-    except Exception as e:
-
-        print(
-            "SEND ERROR:",
-            type(e).__name__,
-            str(e)
-        )
-
-        return False
+    os.replace(
+        temporary,
+        STATE_FILE
+    )
 
 
 # =========================================================
-# CHECK PUBLISH TIME
+# TELEGRAM
 # =========================================================
 
-def check_publish_time(now):
+def send_photo(filename, caption):
 
-    # -----------------------------------------------------
-    # فقط ساعت 14
-    # -----------------------------------------------------
-
-    if now.hour != PUBLISH_HOUR:
-
-        print(
-            f"TIME LOCK: "
-            f"Current hour is "
-            f"{now.hour:02d}:"
-            f"{now.minute:02d}"
+    if not TOKEN or not CHANNEL:
+        raise RuntimeError(
+            "BOT_TOKEN or CHANNEL_ID is missing."
         )
 
-        print(
-            "IPE is allowed to publish only at 14:00 Iran time."
+    url = (
+        f"https://api.telegram.org/"
+        f"bot{TOKEN}/sendPhoto"
+    )
+
+    with open(filename, "rb") as photo:
+
+        response = requests.post(
+            url,
+            data={
+                "chat_id": CHANNEL,
+                "caption": caption,
+                "parse_mode": "HTML",
+            },
+            files={
+                "photo": photo
+            },
+            timeout=90
         )
 
-        return False
+    response.raise_for_status()
 
+    result = response.json()
 
-    # -----------------------------------------------------
-    # بازه 14:00 تا 14:09
-    # -----------------------------------------------------
-
-    if now.minute > 9:
-
-        print(
-            f"TIME LOCK: "
-            f"Current time is "
-            f"{now.strftime('%H:%M')}"
+    if not result.get("ok"):
+        raise RuntimeError(
+            f"Telegram rejected message: {result}"
         )
 
-        print(
-            "IPE scheduled publication window has passed."
-        )
-
-        return False
-
-
-    return True
+    return result
 
 
 # =========================================================
-# CHECK HOLIDAY
+# WORKING DAY
 # =========================================================
 
-def check_holiday(now):
-
-    # =====================================================
-    # FRIDAY
-    # =====================================================
+def check_working_day(now):
 
     if now.weekday() == 4:
-
-        print(
-            "HOLIDAY: FRIDAY"
-        )
-
-        print(
-            "No IPE price will be published today."
-        )
-
+        print("Friday: publication disabled.")
         return False
-
-
-    # =====================================================
-    # OFFICIAL HOLIDAY
-    # =====================================================
 
     try:
 
-        holiday = is_non_working_day(
-            now.date()
+        holiday = is_non_working_day(now.date())
+
+    except Exception as error:
+
+        raise RuntimeError(
+            f"Holiday verification failed: {error}"
         )
-
-    except Exception as e:
-
-        print(
-            "HOLIDAY CHECK ERROR:",
-            type(e).__name__,
-            str(e)
-        )
-
-        print(
-            "FAIL SAFE: "
-            "No IPE price will be published."
-        )
-
-        return False
-
 
     if holiday:
 
         try:
-
-            holiday_name = get_holiday_name(
-                now.date()
-            )
-
+            name = get_holiday_name(now.date())
         except Exception:
+            name = "تعطیل رسمی"
 
-            holiday_name = None
-
-
-        print(
-            "HOLIDAY: OFFICIAL HOLIDAY"
-        )
-
-
-        if holiday_name:
-
-            print(
-                "Holiday:",
-                holiday_name
-            )
-
-
-        print(
-            "No IPE price will be published today."
-        )
+        print("HOLIDAY:", name)
 
         return False
 
-
     return True
-
-
-# =========================================================
-# VALIDATE RESULTS
-# =========================================================
-
-def validate_results(results):
-
-    if not results:
-
-        print(
-            "ERROR: No IPE results."
-        )
-
-        return None
-
-
-    # =====================================================
-    # ALL EXPECTED SIZES MUST EXIST
-    # =====================================================
-
-    actual_sizes = {
-
-        item["size"]
-
-        for item in results
-
-        if (
-            item["factory"]
-            or item["tehran"]
-        )
-    }
-
-
-    print(
-        "AVAILABLE SIZES:",
-        sorted(
-            actual_sizes,
-            key=lambda x: int(x)
-        )
-    )
-
-
-    if actual_sizes != ALLOWED_SIZES:
-
-        print(
-            "ERROR: IPE sizes are incomplete."
-        )
-
-        print(
-            "Expected:",
-            sorted(
-                ALLOWED_SIZES,
-                key=lambda x: int(x)
-            )
-        )
-
-        print(
-            "Received:",
-            sorted(
-                actual_sizes,
-                key=lambda x: int(x)
-            )
-        )
-
-        return None
-
-
-    # =====================================================
-    # TEHRAN
-    # =====================================================
-
-    tehran_count = sum(
-
-        1
-
-        for item in results
-
-        if item["tehran"]
-
-    )
-
-
-    print(
-        f"TEHRAN COUNT: {tehran_count}"
-    )
-
-
-    if tehran_count < EXPECTED_SIZES:
-
-        print(
-            "ERROR: Tehran prices are incomplete."
-        )
-
-        return None
-
-
-    # =====================================================
-    # FACTORY
-    # =====================================================
-    #
-    # سایز 12 ممکن است قیمت کارخانه نداشته باشد.
-    # بنابراین حداقل 8 قیمت کارخانه لازم است.
-    # =====================================================
-
-    factory_count = sum(
-
-        1
-
-        for item in results
-
-        if item["factory"]
-
-    )
-
-
-    print(
-        f"FACTORY COUNT: {factory_count}"
-    )
-
-
-    if factory_count < 8:
-
-        print(
-            "ERROR: Factory prices are incomplete."
-        )
-
-        return None
-
-
-    # =====================================================
-    # FINAL VALIDATION
-    # =====================================================
-
-    print(
-        "PRICE VALIDATION: OK"
-    )
-
-
-    return results
 
 
 # =========================================================
@@ -1687,294 +861,157 @@ def validate_results(results):
 
 def main():
 
-    now = datetime.now(
-        TEHRAN
-    )
+    now = datetime.now(TEHRAN)
 
+    print("=" * 50)
+    print("DIGIAHAN IPE PRICE BOT")
+    print("IRAN TIME:", now.strftime("%Y-%m-%d %H:%M:%S"))
+    print("=" * 50)
 
-    print(
-        "========================================"
-    )
-
-    print(
-        "IPE CHANNEL"
-    )
-
-    print(
-        "SOURCE: AHANONLINE"
-    )
-
-    print(
-        "Iran time:",
-        now.strftime(
-            "%Y-%m-%d %H:%M:%S"
-        )
-    )
-
-    print(
-        "========================================"
-    )
-
-
-    # =====================================================
-    # 1. TIME LOCK
-    # =====================================================
-
-    if not check_publish_time(
-        now
-    ):
-
-        print(
-            "IPE BOT STOPPED BY TIME LOCK."
+    if not TOKEN or not CHANNEL:
+        raise RuntimeError(
+            "Telegram environment variables are missing."
         )
 
-        sys.exit(0)
+    if not check_working_day(now):
+        print("Non-working day. No publication.")
+        return
 
+    if now.hour != PUBLISH_HOUR or now.minute > 9:
+        print("Outside publication window. No publication.")
+        return
 
-    # =====================================================
-    # 2. HOLIDAY LOCK
-    # =====================================================
+    state = load_state()
 
-    if not check_holiday(
-        now
-    ):
+    today = now.strftime("%Y-%m-%d")
 
-        print(
-            "IPE BOT STOPPED BY HOLIDAY LOCK."
+    if state.get("date") != today:
+        state = {
+            "date": today,
+            "zob": False,
+            "other": False,
+        }
+
+    if state.get("zob") and state.get("other"):
+        print("Both posts have already been sent today.")
+        return
+
+    # 1. Scrape
+
+    products = scrape_digiahan()
+
+    # 2. Validate
+
+    validate_products(products)
+
+    # 3. Split
+
+    zob_products = [
+        item for item in products
+        if is_zob_ahan(item["raw"])
+    ]
+
+    other_products = [
+        item for item in products
+        if not is_zob_ahan(item["raw"])
+    ]
+
+    if not zob_products:
+        raise RuntimeError(
+            "No Zob Ahan products detected. No publication."
         )
 
-        sys.exit(0)
-
-
-    # =====================================================
-    # 3. ENVIRONMENT
-    # =====================================================
-
-    missing = []
-
-
-    if not TOKEN:
-
-        missing.append(
-            "BOT_TOKEN"
+    if not other_products:
+        raise RuntimeError(
+            "No other-factory products detected. No publication."
         )
 
+    # 4. Prepare posts
 
-    if not CHANNEL:
+    jobs = [
+        (
+            "zob",
+            zob_products,
+            "تیرآهن ذوب‌آهن اصفهان",
+            "ipe_zob.jpg",
+            FACTORY_GROUP,
+        ),
+        (
+            "other",
+            other_products,
+            "تیرآهن سایر کارخانه‌ها",
+            "ipe_other.jpg",
+            OTHER_GROUP,
+        ),
+    ]
 
-        missing.append(
-            "CHANNEL_ID"
+    for key, group_products, title, filename, group in jobs:
+
+        if state.get(key):
+            print(f"{key}: already sent; skipping.")
+            continue
+
+        # Final checks before each send
+
+        current = datetime.now(TEHRAN)
+
+        if not check_working_day(current):
+            raise RuntimeError(
+                "Working-day check failed before sending."
+            )
+
+        if current.hour != PUBLISH_HOUR or current.minute > 9:
+            raise RuntimeError(
+                "Publication time window passed."
+            )
+
+        # Create image
+
+        create_image(
+            group_products,
+            group,
+            filename
         )
 
-
-    if not PEXELS_KEY:
-
-        missing.append(
-            "PEXELS_API_KEY"
+        caption = build_caption(
+            group_products,
+            title
         )
 
+        # Send
 
-    if missing:
+        print("Sending:", key)
 
-        print(
-            "ERROR: missing environment variables:",
-            ", ".join(missing)
+        send_photo(
+            filename,
+            caption
         )
 
-        sys.exit(1)
+        # Save immediately after successful send
 
+        state[key] = True
+        state["date"] = today
 
-    # =====================================================
-    # 4. GET PRICES
-    # =====================================================
+        save_state(state)
 
-    results = parse_ipe_prices()
+        print("SUCCESS:", key)
 
+    print("=" * 50)
+    print("IPE PUBLICATION COMPLETED")
+    print("=" * 50)
 
-    if not results:
-
-        print(
-            "ERROR: No IPE prices received."
-        )
-
-        sys.exit(1)
-
-
-    # =====================================================
-    # 5. VALIDATE
-    # =====================================================
-
-    valid = validate_results(
-        results
-    )
-
-
-    if valid is None:
-
-        print(
-            "IPE BOT STOPPED: "
-            "PRICE VALIDATION FAILED."
-        )
-
-        sys.exit(1)
-
-
-    # =====================================================
-    # 6. PRINT PRICES
-    # =====================================================
-
-    for item in valid:
-
-        size = item["size"]
-
-        factory = item["factory"]
-
-        tehran = item["tehran"]
-
-
-        print(
-            f"IPE {size} | "
-            f"FACTORY: "
-            f"{factory['price'] if factory else 'N/A'} | "
-            f"TEHRAN: "
-            f"{tehran['price'] if tehran else 'N/A'}"
-        )
-
-
-    # =====================================================
-    # 7. CREATE IMAGE
-    # =====================================================
-
-    print(
-        "Creating price image..."
-    )
-
-
-    try:
-
-        image_file = create_price_image(
-            valid
-        )
-
-    except Exception as e:
-
-        print(
-            "IMAGE ERROR:",
-            type(e).__name__,
-            str(e)
-        )
-
-        sys.exit(1)
-
-
-    # =====================================================
-    # 8. CAPTION
-    # =====================================================
-
-    caption = build_caption(
-        valid
-    )
-
-
-    # =====================================================
-    # 9. FINAL TIME CHECK
-    # =====================================================
-
-    final_now = datetime.now(
-        TEHRAN
-    )
-
-
-    if not check_publish_time(
-        final_now
-    ):
-
-        print(
-            "FINAL TIME LOCK: "
-            "Publication cancelled."
-        )
-
-        sys.exit(0)
-
-
-    # =====================================================
-    # 10. FINAL HOLIDAY CHECK
-    # =====================================================
-
-    if not check_holiday(
-        final_now
-    ):
-
-        print(
-            "FINAL HOLIDAY LOCK: "
-            "Publication cancelled."
-        )
-
-        sys.exit(0)
-
-
-    # =====================================================
-    # 11. SEND
-    # =====================================================
-
-    print(
-        "Sending to channel..."
-    )
-
-
-    success = send_photo(
-        image_file,
-        caption
-    )
-
-
-    # =====================================================
-    # 12. FINAL
-    # =====================================================
-
-    print(
-        "========================================"
-    )
-
-
-    if success:
-
-        print(
-            "CHANNEL: SUCCESS"
-        )
-
-        print(
-            "IPE DAILY PUBLICATION COMPLETED."
-        )
-
-        print(
-            "========================================"
-        )
-
-        sys.exit(0)
-
-
-    else:
-
-        print(
-            "CHANNEL: FAILED"
-        )
-
-        print(
-            "IPE DAILY PUBLICATION FAILED."
-        )
-
-        print(
-            "========================================"
-        )
-
-        sys.exit(1)
-
-
-# =========================================================
-# RUN
-# =========================================================
 
 if __name__ == "__main__":
 
-    main()
+    try:
+        main()
+
+    except Exception as error:
+
+        print("=" * 50)
+        print("IPE BOT ERROR")
+        print(type(error).__name__, str(error))
+        print("NO FURTHER POSTS WILL BE SENT")
+        print("=" * 50)
+
+        sys.exit(1)
