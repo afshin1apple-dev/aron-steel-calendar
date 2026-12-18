@@ -1,301 +1,178 @@
+
 name: IPE Bot
 
 on:
   workflow_dispatch:
-
   schedule:
-    # =====================================================
-    # IPE PRICE BOT
-    #
-    # 14:00 ایران = 10:30 UTC
-    #
-    # شنبه تا پنجشنبه
-    # جمعه اجرا نمی‌شود
-    # =====================================================
+    # 14:00 Tehran = 10:30 UTC
+    # Saturday to Thursday
     - cron: "30 10 * * 0-4,6"
-
-
-# =========================================================
-# PREVENT MULTIPLE IPE RUNS
-# =========================================================
-#
-# اگر GitHub به هر دلیل Workflow را دوباره اجرا کند،
-# اجرای دوم همزمان با اجرای اول انجام نمی‌شود.
-#
-# cancel-in-progress = false
-#
-# یعنی اجرای قبلی قطع نمی‌شود.
-# اجرای بعدی منتظر می‌ماند و بعد قفل روزانه را چک می‌کند.
-# =========================================================
 
 concurrency:
   group: ipe-price-bot
   cancel-in-progress: false
 
-
 jobs:
-
   ipe:
-
     runs-on: ubuntu-latest
-
-    # =====================================================
-    # PERMISSIONS
-    # =====================================================
 
     permissions:
       contents: read
       actions: read
 
-
     steps:
-
-      # ===================================================
-      # CHECKOUT
-      # ===================================================
-
       - name: Checkout
         uses: actions/checkout@v4
 
-
-      # ===================================================
-      # SETUP PYTHON
-      # ===================================================
-
       - name: Setup Python
         uses: actions/setup-python@v5
-
         with:
           python-version: "3.12"
 
-
-      # ===================================================
-      # INSTALL DEPENDENCIES
-      # ===================================================
-
       - name: Install dependencies
         run: |
-
           python -m pip install --upgrade pip
-
           pip install -r requirements.txt
 
-
-      # ===================================================
-      # CHECK PILLOW
-      # ===================================================
-
-      - name: Check Pillow
+      # Install the actual Chromium browser required by Playwright
+      - name: Install Playwright Chromium
         run: |
+          python -m playwright install --with-deps chromium
 
-          python -c "
-          from PIL import Image, ImageDraw, ImageFont
-          print('Pillow OK')
-          "
-
-
-      # ===================================================
-      # CALCULATE IRAN DATE
-      # ===================================================
+      - name: Check dependencies
+        run: |
+          python -c "from PIL import Image, ImageDraw, ImageFont; print('Pillow OK')"
+          python -c "from playwright.sync_api import sync_playwright; print('Playwright OK')"
 
       - name: Calculate Iran Date
         id: iran_date
         shell: bash
         run: |
-
           IRAN_DATE=$(TZ=Asia/Tehran date '+%Y-%m-%d')
-
           echo "Iran date: $IRAN_DATE"
-
           echo "iran_date=$IRAN_DATE" >> "$GITHUB_OUTPUT"
-
           echo "IPE_LOCK_NAME=ipe-success-$IRAN_DATE" >> "$GITHUB_ENV"
+          echo "IPE_STATE_NAME=ipe-progress-$IRAN_DATE" >> "$GITHUB_ENV"
 
-
-      # ===================================================
-      # DAILY IPE LOCK
-      # ===================================================
-      #
-      # اگر امروز قبلاً IPE با موفقیت ارسال شده باشد،
-      # این مرحله متوجه می‌شود و اجرای جدید را متوقف می‌کند.
-      #
-      # این قفل از Artifact خود GitHub Actions استفاده می‌کند.
-      # =====================================================
+      # Restore progress saved by a previous run of this workflow.
+      - name: Restore Daily IPE Progress
+        uses: dawidd6/action-download-artifact@v6
+        continue-on-error: true
+        with:
+          workflow: IPE Bot
+          name: ${{ env.IPE_STATE_NAME }}
+          path: .ipe_state
+          if_no_artifact_found: ignore
+          search_artifacts: true
 
       - name: Check Daily IPE Lock
         id: daily_lock
         uses: actions/github-script@v7
-
         env:
           IPE_LOCK_NAME: ${{ env.IPE_LOCK_NAME }}
-
         with:
           script: |
-
-            const artifacts =
-              await github.rest.actions.listArtifactsForRepo({
+            const artifacts = await github.paginate(
+              github.rest.actions.listArtifactsForRepo,
+              {
                 owner: context.repo.owner,
                 repo: context.repo.repo,
                 per_page: 100
-              });
+              }
+            );
 
-            const found =
-              artifacts.data.artifacts.find(
-                artifact =>
-                  artifact.name === process.env.IPE_LOCK_NAME &&
-                  artifact.expired === false
-              );
+            const found = artifacts.find(
+              artifact =>
+                artifact.name === process.env.IPE_LOCK_NAME &&
+                artifact.expired === false
+            );
+
+            core.setOutput("locked", found ? "true" : "false");
 
             if (found) {
-
-              core.setOutput("locked", "true");
-
-              core.info(
-                "========================================"
-              );
-
-              core.info(
-                "IPE DAILY LOCK FOUND"
-              );
-
-              core.info(
-                `Lock: ${process.env.IPE_LOCK_NAME}`
-              );
-
-              core.info(
-                "IPE already published today."
-              );
-
-              core.info(
-                "No second publication will be made."
-              );
-
-              core.info(
-                "========================================"
-              );
-
+              core.info("IPE already published today. Duplicate blocked.");
             } else {
-
-              core.setOutput("locked", "false");
-
-              core.info(
-                "No IPE daily lock found."
-              );
-
-              core.info(
-                "Publication is allowed."
-              );
+              core.info("No daily lock found.");
             }
-
-
-      # ===================================================
-      # STOP IF ALREADY PUBLISHED
-      # ===================================================
 
       - name: Stop Duplicate IPE Run
         if: steps.daily_lock.outputs.locked == 'true'
         run: |
-
-          echo "========================================"
-          echo "IPE ALREADY PUBLISHED TODAY"
-          echo "DUPLICATE RUN BLOCKED"
-          echo "========================================"
-
+          echo "IPE already published today."
           exit 0
-
-
-      # ===================================================
-      # RUN IPE BOT
-      # ===================================================
 
       - name: Run IPE Bot
         if: steps.daily_lock.outputs.locked != 'true'
-
         env:
-
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-
           CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
-
-          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
-
+          IPE_STATE_FILE: .ipe_state/state.json
         run: |
-
-          echo "======================================"
-
           echo "Starting IPE Bot"
-
-          echo "======================================"
-
           echo "UTC time:"
-
           date -u
-
           echo "Iran time:"
-
           TZ=Asia/Tehran date
-
-          echo "======================================"
-
           python ipe.py
 
-          EXIT_CODE=$?
+      # Save progress even if the second post fails.
+      - name: Save Daily IPE Progress
+        if: always() && steps.daily_lock.outputs.locked != 'true' && hashFiles('.ipe_state/state.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.IPE_STATE_NAME }}
+          path: .ipe_state/state.json
+          retention-days: 2
+          overwrite: true
 
-          echo "======================================"
+      # Create the final daily lock only if BOTH posts were sent.
+      - name: Verify Both Posts Sent
+        id: verify_posts
+        if: success() && steps.daily_lock.outputs.locked != 'true'
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import sys
 
-          echo "IPE Bot exit code: $EXIT_CODE"
+          path = ".ipe_state/state.json"
 
-          echo "======================================"
+          if not os.path.exists(path):
+              print("Progress file missing. Daily lock will not be created.")
+              sys.exit(1)
 
-          exit $EXIT_CODE
+          with open(path, encoding="utf-8") as f:
+              state = json.load(f)
 
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
 
-      # ===================================================
-      # CREATE DAILY LOCK
-      # ===================================================
-      #
-      # این مرحله فقط وقتی اجرا می‌شود که python ipe.py
-      # با موفقیت کامل تمام شده باشد.
-      #
-      # بنابراین اگر Telegram ارسال نشود،
-      # قفل ثبت نمی‌شود.
-      # ===================================================
+          today = datetime.now(ZoneInfo("Asia/Tehran")).strftime("%Y-%m-%d")
+
+          complete = (
+              state.get("date") == today
+              and state.get("zob") is True
+              and state.get("other") is True
+          )
+
+          if not complete:
+              print("Both posts are not confirmed as sent.")
+              sys.exit(1)
+
+          print("Both posts confirmed successfully.")
+          PY
 
       - name: Create Daily IPE Lock
-        if: success() && steps.daily_lock.outputs.locked != 'true'
-
-        shell: bash
-
+        if: success() && steps.verify_posts.outcome == 'success'
         run: |
-
           echo "IPE SUCCESS" > ipe-success.txt
-
-          echo "Iran date:" >> ipe-success.txt
-
           TZ=Asia/Tehran date '+%Y-%m-%d %H:%M:%S' >> ipe-success.txt
 
-          echo "========================================"
-
-          echo "IPE DAILY LOCK WILL BE CREATED"
-
-          echo "Lock name: $IPE_LOCK_NAME"
-
-          echo "========================================"
-
-
-      # ===================================================
-      # SAVE DAILY LOCK
-      # ===================================================
-
       - name: Upload Daily IPE Lock
-        if: success() && steps.daily_lock.outputs.locked != 'true'
-
+        if: success() && steps.verify_posts.outcome == 'success'
         uses: actions/upload-artifact@v4
-
         with:
-
           name: ${{ env.IPE_LOCK_NAME }}
-
           path: ipe-success.txt
-
           retention-days: 2
