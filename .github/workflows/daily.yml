@@ -3,7 +3,9 @@ name: Daily Calendar
 
 on:
   schedule:
+    # Every day at 08:00 Tehran time (UTC 04:30)
     - cron: '30 4 * * *'
+
   workflow_dispatch:
 
 permissions:
@@ -41,16 +43,37 @@ jobs:
           CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
           PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
         run: |
+          echo "======================================"
+          echo "Starting Daily Calendar"
           echo "UTC time:"
           date -u
           echo "Tehran time:"
           date
+          echo "======================================"
+
           python calendar_bot.py
 
       - name: Save calendar history
         run: |
+          touch calendar_history.json
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
           git add calendar_history.json
-          git diff --cached --quiet || git commit -m "Update calendar history"
-          git push
+
+          if ! git diff --cached --quiet; then
+            git commit -m "Update calendar history"
+            git push
+          else
+            echo "No history changes to save."
+          fi
+
+      - name: Show final status
+        if: always()
+        run: |
+          echo "======================================"
+          echo "Calendar workflow finished"
+          echo "Tehran time:"
+          date
+          echo "======================================"
