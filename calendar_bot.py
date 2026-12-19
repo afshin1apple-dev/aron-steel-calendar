@@ -7,7 +7,7 @@ from datetime import datetime, time
 from zoneinfo import ZoneInfo
 
 # =========================================================
-# تنظیمات اصلی
+# SETTINGS
 # =========================================================
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
@@ -15,15 +15,17 @@ CHANNEL_ID = os.environ["CHANNEL_ID"]
 PEXELS_API_KEY = os.environ.get("PEXELS_API_KEY", "")
 
 TELEGRAM_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
+
 HISTORY_FILE = "calendar_history.json"
 
 TEHRAN = ZoneInfo("Asia/Tehran")
 
-START_TIME = time(8, 0)
+# Main: 07:00 - 08:00
+# Backup: 08:00 - 09:00
+
+START_TIME = time(7, 0)
 END_TIME = time(9, 0)
 
-# تعطیلات رسمی شمسی را با فرمت YYYY/MM/DD وارد کن
-# نمونه: "1405/01/01,1405/01/02"
 IRAN_HOLIDAYS = set(
     item.strip()
     for item in os.environ.get("IRAN_HOLIDAYS", "").split(",")
@@ -31,10 +33,11 @@ IRAN_HOLIDAYS = set(
 )
 
 # =========================================================
-# تبدیل تاریخ میلادی به شمسی
+# GREGORIAN TO JALALI
 # =========================================================
 
 def gregorian_to_jalali(gy, gm, gd):
+
     g_days_in_month = [
         31, 28, 31, 30, 31, 30,
         31, 31, 30, 31, 30, 31
@@ -88,7 +91,7 @@ def gregorian_to_jalali(gy, gm, gd):
 
 
 # =========================================================
-# جملات انگیزشی
+# MOTIVATIONAL QUOTES
 # =========================================================
 
 MOTIVATIONAL_QUOTES = [
@@ -116,10 +119,11 @@ WEEKDAYS = {
 
 
 # =========================================================
-# مدیریت تاریخچه
+# HISTORY
 # =========================================================
 
 def load_history():
+
     try:
         if not os.path.exists(HISTORY_FILE):
             return {}
@@ -135,11 +139,17 @@ def load_history():
 
 
 def save_history(history):
+
     try:
         temp_file = HISTORY_FILE + ".tmp"
 
         with open(temp_file, "w", encoding="utf-8") as f:
-            json.dump(history, f, ensure_ascii=False, indent=2)
+            json.dump(
+                history,
+                f,
+                ensure_ascii=False,
+                indent=2
+            )
 
         os.replace(temp_file, HISTORY_FILE)
 
@@ -151,6 +161,7 @@ def save_history(history):
 
 
 def already_sent(jalali_date):
+
     history = load_history()
 
     if history.get("last_sent_date") == jalali_date:
@@ -161,7 +172,7 @@ def already_sent(jalali_date):
 
 
 # =========================================================
-# دریافت عکس
+# GET IMAGE
 # =========================================================
 
 def get_image():
@@ -171,9 +182,12 @@ def get_image():
         return None
 
     try:
+
         response = requests.get(
             "https://api.pexels.com/v1/search",
-            headers={"Authorization": PEXELS_API_KEY},
+            headers={
+                "Authorization": PEXELS_API_KEY
+            },
             params={
                 "query": "business success motivation",
                 "per_page": 20,
@@ -196,18 +210,21 @@ def get_image():
         return photo.get("src", {}).get("large")
 
     except Exception as e:
+
         print("Pexels error:", e)
         return None
 
 
 # =========================================================
-# ارسال تلگرام
+# TELEGRAM
 # =========================================================
 
 def send_calendar(image_url, message):
 
     try:
+
         if image_url:
+
             response = requests.post(
                 f"{TELEGRAM_URL}/sendPhoto",
                 data={
@@ -218,7 +235,9 @@ def send_calendar(image_url, message):
                 },
                 timeout=40
             )
+
         else:
+
             response = requests.post(
                 f"{TELEGRAM_URL}/sendMessage",
                 data={
@@ -238,12 +257,13 @@ def send_calendar(image_url, message):
         return response.json().get("ok", False)
 
     except Exception as e:
+
         print("Telegram error:", e)
         return False
 
 
 # =========================================================
-# اجرای اصلی
+# MAIN
 # =========================================================
 
 def main():
@@ -256,24 +276,25 @@ def main():
 
     print("Tehran time:", iran_time.isoformat())
 
-    # -----------------------------------------------------
-    # کنترل ساعت انتشار
-    # -----------------------------------------------------
-
     current_time = iran_time.time().replace(tzinfo=None)
+
+    # -----------------------------------------------------
+    # POSTING WINDOW
+    # -----------------------------------------------------
 
     if not (START_TIME <= current_time < END_TIME):
 
         print("OUTSIDE ALLOWED POSTING WINDOW")
-        print("Allowed time: 08:00 to 09:00 Tehran")
-        print("No message will be sent.")
-
+        print("Allowed time: 07:00 to 09:00 Tehran")
         return
 
-    print("Posting window confirmed.")
+    if current_time < time(8, 0):
+        print("MAIN POSTING WINDOW")
+    else:
+        print("BACKUP POSTING WINDOW")
 
     # -----------------------------------------------------
-    # تاریخ شمسی
+    # JALALI DATE
     # -----------------------------------------------------
 
     jy, jm, jd = gregorian_to_jalali(
@@ -287,7 +308,7 @@ def main():
     print("Iran date:", jalali_date)
 
     # -----------------------------------------------------
-    # جلوگیری از ارسال جمعه
+    # FRIDAY
     # -----------------------------------------------------
 
     weekday = iran_time.strftime("%A")
@@ -295,33 +316,29 @@ def main():
 
     if weekday == "Friday":
 
-        print("Friday detected.")
-        print("No calendar will be published.")
-
+        print("Friday detected. No posting.")
         return
 
     # -----------------------------------------------------
-    # جلوگیری از ارسال تعطیلات رسمی
+    # OFFICIAL HOLIDAYS
     # -----------------------------------------------------
 
     if jalali_date in IRAN_HOLIDAYS:
 
         print("Official holiday detected:", jalali_date)
-        print("No calendar will be published.")
-
         return
 
     # -----------------------------------------------------
-    # جلوگیری از ارسال تکراری
+    # DUPLICATE PROTECTION
     # -----------------------------------------------------
 
     if already_sent(jalali_date):
 
-        print("Duplicate calendar detected.")
+        print("Duplicate calendar prevented.")
         return
 
     # -----------------------------------------------------
-    # ساخت متن
+    # MESSAGE
     # -----------------------------------------------------
 
     quote = random.choice(MOTIVATIONAL_QUOTES)
@@ -340,7 +357,7 @@ def main():
 """.strip()
 
     # -----------------------------------------------------
-    # دریافت عکس
+    # IMAGE
     # -----------------------------------------------------
 
     print("Getting image...")
@@ -353,24 +370,34 @@ def main():
         print("No image found. Sending text.")
 
     # -----------------------------------------------------
-    # کنترل دوباره ساعت پیش از ارسال
+    # FINAL TIME CHECK
     # -----------------------------------------------------
 
     final_time = datetime.now(TEHRAN)
 
-    if not (START_TIME <= final_time.time().replace(tzinfo=None) < END_TIME):
+    final_clock = final_time.time().replace(tzinfo=None)
+
+    if not (START_TIME <= final_clock < END_TIME):
 
         print("Posting window expired before sending.")
         return
 
     # -----------------------------------------------------
-    # ارسال
+    # FINAL DUPLICATE CHECK
+    # -----------------------------------------------------
+
+    if already_sent(jalali_date):
+        print("Duplicate prevented before sending.")
+        return
+
+    # -----------------------------------------------------
+    # SEND
     # -----------------------------------------------------
 
     success = send_calendar(image_url, message)
 
     # -----------------------------------------------------
-    # ثبت تاریخچه
+    # SAVE HISTORY
     # -----------------------------------------------------
 
     if success:
@@ -382,10 +409,7 @@ def main():
         history["last_sent_date"] = jalali_date
         history["last_sent_at"] = sent_at.isoformat()
 
-        if save_history(history):
-            print("Calendar history saved.")
-        else:
-            print("WARNING: History save failed.")
+        save_history(history)
 
         print("SUCCESSFUL POST")
         print("Actual Tehran posting time:", sent_at.isoformat())
