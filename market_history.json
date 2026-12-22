@@ -9,14 +9,14 @@
     "bitcoin": 79848,
     "tether": 1989990.0
   },
-  "last_market_post_date": "2026-12-21",
-  "last_market_post_time": "2026-12-21 15:40:26",
+  "last_market_post_date": "2026-12-22",
+  "last_market_post_time": "2026-12-22 15:26:53",
   "last_market_post_prices": {
-    "gold_world": 3645.55,
-    "gold18": 250466000.0,
-    "coin": 2519550000.0,
-    "bitcoin": 45093,
-    "tether": 2901800.0
+    "gold_world": 3625.44,
+    "gold18": 250208000.0,
+    "coin": 2520500000.0,
+    "bitcoin": 45363,
+    "tether": 2942970.0
   },
-  "market_tether": 2901800.0
+  "market_tether": 2942970.0
 }
